@@ -1,0 +1,5 @@
+Flask[async]
+requests
+aiohttp
+pycryptodome
+protobuf
