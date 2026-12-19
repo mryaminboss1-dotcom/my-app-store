@@ -3,6 +3,9 @@
   "builds": [
     { "src": "index.py", "use": "@vercel/python" }
   ],
+  "functions": {
+    "index.py": { "maxDuration": 60 }
+  },
   "routes": [
     { "src": "/(.*)", "dest": "index.py" }
   ]

@@ -4,6 +4,8 @@ from flask import Flask, request, jsonify
 import asyncio
 import os
 import json
+import random
+import time
 import binascii
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -27,11 +29,14 @@ VALID_API_KEYS = {os.environ.get("API_KEY", "TYNEX")}
 
 # Set VERIFY_SSL=0 in env only if the game server rejects the certificate
 VERIFY_SSL = os.environ.get("VERIFY_SSL", "1") != "0"
-REQUEST_TIMEOUT = 15
-MAX_LIKES_PER_CALL = 100
+REQUEST_TIMEOUT = 10
 
-# Daily limit (in-memory; resets at 4:00 AM IST, also on server cold start)
-daily_limit = int(os.environ.get("DAILY_LIMIT", "200"))
+# Goal per /like call: keep sending from ALL accounts (in rounds) until this
+# many likes were really added, never more than this. 0 DAILY_LIMIT = no limit.
+TARGET_LIKES = int(os.environ.get("LIKE_TARGET", "220"))
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "60"))
+TIME_BUDGET = int(os.environ.get("TIME_BUDGET", "35"))   # seconds, no new round after this
+daily_limit = int(os.environ.get("DAILY_LIMIT", "0"))    # 0 = unlimited
 used_count = 0
 _last_reset_day = None
 
@@ -110,30 +115,32 @@ async def send_request(encrypted_uid, token, url):
             async with session.post(
                 url, data=edata, headers=_headers(token), ssl=VERIFY_SSL
             ) as response:
-                return await response.text()
+                await response.read()
+                return response.status
     except Exception as e:
         app.logger.error(f"Exception in send_request: {e}")
         return None
 
 
 async def send_multiple_requests(uid, region, url, tokens):
+    """One like request per token in `tokens` (a list of token strings)."""
     try:
         protobuf_message = create_protobuf_message(uid, region)
         if protobuf_message is None:
-            return None
+            return []
         encrypted_uid = encrypt_message(protobuf_message)
         if encrypted_uid is None:
-            return None
-        # One request per token (a repeated token cannot give another like)
-        count = min(MAX_LIKES_PER_CALL, len(tokens))
-        tasks = [
-            send_request(encrypted_uid, tokens[i]["token"], url)
-            for i in range(count)
-        ]
-        return await asyncio.gather(*tasks, return_exceptions=True)
+            return []
+        sem = asyncio.Semaphore(CONCURRENCY)
+
+        async def one(tok):
+            async with sem:
+                return await send_request(encrypted_uid, tok, url)
+
+        return await asyncio.gather(*[one(t) for t in tokens])
     except Exception as e:
         app.logger.error(f"Exception in send_multiple_requests: {e}")
-        return None
+        return []
 
 
 def create_protobuf(uid):
@@ -217,7 +224,7 @@ def handle_requests():
     if not uid.isdigit():
         return {"error": "UID must be numeric"}, 400
 
-    if used_count >= daily_limit:
+    if daily_limit > 0 and used_count >= daily_limit:
         return _json(OrderedDict([
             ("error", "Daily limit reached"),
             ("status", 4),
@@ -233,41 +240,64 @@ def handle_requests():
                 f"Token file for region {region} is missing or empty. "
                 "Add token_ind.json / token_br.json / token_bd.json"
             )
-        token = tokens[0]['token']
+        pool = [t["token"] for t in tokens if t.get("token")]
+        random.shuffle(pool)          # spread the load over all accounts
         encrypted_uid = enc(uid)
         if encrypted_uid is None:
             raise Exception("Encryption of UID failed.")
 
-        before = make_request(encrypted_uid, region, token)
+        # current like count (try a few tokens in case some are expired)
+        before = None
+        for tk in pool[:5]:
+            before = make_request(encrypted_uid, region, tk)
+            if before is not None:
+                break
         if before is None:
-            raise Exception("Failed to get initial info.")
+            raise Exception("Failed to get initial info (tokens expired or UID not found).")
         before_like = before.AccountInfo.Likes
+        current = before_like
+        info_token = tk
 
         like_url = _base_url(region) + "/LikeProfile"
-        asyncio.run(send_multiple_requests(uid, region, like_url, tokens))
+        deadline = time.time() + TIME_BUDGET
+        pos = sent = ok_http = 0
+        while pos < len(pool) and time.time() < deadline:
+            need = TARGET_LIKES - (current - before_like)
+            if need <= 0:
+                break                                   # target reached: stop, never exceed it
+            batch = pool[pos:pos + need]                # never more requests than still needed
+            pos += len(batch)
+            results = asyncio.run(send_multiple_requests(uid, region, like_url, batch))
+            sent += len(batch)
+            ok_round = sum(1 for r in results if r == 200)
+            ok_http += ok_round
+            after_round = make_request(encrypted_uid, region, info_token)
+            if after_round is not None:
+                current = after_round.AccountInfo.Likes
+            else:                                       # info failed: estimate from HTTP 200s
+                current += ok_round
 
-        after = make_request(encrypted_uid, region, token)
-        if after is None:
-            raise Exception("Failed to get final info.")
-        after_like = after.AccountInfo.Likes
-        like_given = after_like - before_like
+        after = make_request(encrypted_uid, region, info_token)
+        final_like = after.AccountInfo.Likes if after is not None else current
+        like_given = final_like - before_like
         status = 1 if like_given > 0 else 2
-
         if status == 1:
             used_count += 1
+        src = after if after is not None else before
 
         return _json(OrderedDict([
             ("LikesGivenByAPI", like_given),
-            ("LikesafterCommand", after_like),
+            ("LikesafterCommand", final_like),
             ("LikesbeforeCommand", before_like),
-            ("PlayerNickname", after.AccountInfo.PlayerNickname),
-            ("Level", after.AccountInfo.Levels),
-            ("Region", after.AccountInfo.PlayerRegion),
-            ("UID", after.AccountInfo.UID),
+            ("PlayerNickname", src.AccountInfo.PlayerNickname),
+            ("Level", src.AccountInfo.Levels),
+            ("Region", src.AccountInfo.PlayerRegion),
+            ("UID", src.AccountInfo.UID),
+            ("TargetLikes", TARGET_LIKES),
+            ("TargetReached", like_given >= TARGET_LIKES),
+            ("RequestsSent", sent),
+            ("AccountsAvailable", len(pool)),
             ("status", status),
-            ("daily_limit", daily_limit),
-            ("used", used_count),
-            ("remaining", max(daily_limit - used_count, 0)),
             ("credit", BRAND),
         ]))
 
@@ -280,9 +310,10 @@ def handle_requests():
 def remain_info():
     _reset_if_new_day()
     return jsonify({
-        "daily_limit": daily_limit,
-        "remaining": max(daily_limit - used_count, 0),
+        "daily_limit": daily_limit if daily_limit > 0 else "unlimited",
+        "remaining": max(daily_limit - used_count, 0) if daily_limit > 0 else "unlimited",
         "used": used_count,
+        "target_per_call": TARGET_LIKES,
         "reset_info": "4:00 AM IST",
         "credit": BRAND,
     })
